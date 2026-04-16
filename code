@@ -1,0 +1,215 @@
+pip install nilearn numpy pandas matplotlib seaborn scikit-learn networkx
+
+# ── Imports ────────────────────────────────────────────────────────────────────
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import seaborn as sns
+import networkx as nx
+
+from nilearn import datasets, plotting
+from nilearn.maskers import NiftiLabelsMasker
+from nilearn.connectome import ConnectivityMeasure
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import AgglomerativeClustering
+from sklearn.decomposition import PCA
+
+import warnings
+warnings.filterwarnings("ignore")
+
+print("=" * 60)
+print("  fMRI Analysis Pipeline")
+print("=" * 60)
+
+
+# ── 1. Download Sample fMRI Data ───────────────────────────────────────────────
+print("\n[1/6] Downloading sample fMRI dataset (ADHD-200, 1 subject)...")
+
+# Nilearn fetches this automatically; ~30 MB download on first run
+adhd_dataset = datasets.fetch_adhd(n_subjects=1)
+fmri_img     = adhd_dataset.func[0]          # 4-D NIfTI image (x, y, z, time)
+confounds    = adhd_dataset.confounds[0]      # motion + WM/CSF regressors
+
+print(f"    Image path : {fmri_img}")
+print(f"    Confounds  : {confounds}")
+
+
+# ── 2. Load Atlas (Harvard-Oxford cortical, 48 ROIs) ──────────────────────────
+print("\n[2/6] Loading Harvard-Oxford cortical atlas...")
+
+atlas       = datasets.fetch_atlas_harvard_oxford("cort-maxprob-thr25-2mm")
+atlas_img   = atlas.maps
+atlas_labels = atlas.labels          # list of region names
+n_rois      = len(atlas_labels)
+print(f"    Atlas regions : {n_rois}")
+
+
+# ── 3. Extract Time-Series Signals per ROI ────────────────────────────────────
+print("\n[3/6] Extracting ROI time-series (with denoising)...")
+
+masker = NiftiLabelsMasker(
+    labels_img      = atlas_img,
+    standardize     = True,          # z-score each region's signal
+    detrend         = True,          # remove linear trends
+    low_pass        = 0.1,           # low-pass filter (Hz)
+    high_pass       = 0.01,          # high-pass filter (Hz)
+    t_r             = 2.0,           # repetition time in seconds
+    memory          = "nilearn_cache",
+    verbose         = 0,
+)
+
+time_series = masker.fit_transform(fmri_img, confounds=confounds)
+n_timepoints, n_rois_extracted = time_series.shape
+print(f"    Time-series shape : {time_series.shape}  (timepoints × ROIs)")
+
+
+# ── 4. Functional Connectivity Matrix ─────────────────────────────────────────
+print("\n[4/6] Computing functional connectivity (Pearson correlation)...")
+
+correlation_measure = ConnectivityMeasure(kind="correlation")
+conn_matrix = correlation_measure.fit_transform([time_series])[0]
+
+# Zero out diagonal (self-correlation = 1, not meaningful)
+np.fill_diagonal(conn_matrix, 0)
+
+print(f"    Connectivity matrix shape : {conn_matrix.shape}")
+print(f"    Mean absolute correlation : {np.abs(conn_matrix).mean():.4f}")
+
+
+# ── 5. Unsupervised Clustering of Brain Regions ───────────────────────────────
+print("\n[5/6] Clustering brain regions via Agglomerative Clustering...")
+
+n_clusters = 6
+scaler     = StandardScaler()
+X_scaled   = scaler.fit_transform(conn_matrix)
+
+clustering = AgglomerativeClustering(n_clusters=n_clusters, linkage="ward")
+labels     = clustering.fit_predict(X_scaled)
+
+# PCA for 2-D visualization
+pca   = PCA(n_components=2, random_state=42)
+X_pca = pca.fit_transform(X_scaled)
+
+cluster_df = pd.DataFrame({
+    "PC1"    : X_pca[:, 0],
+    "PC2"    : X_pca[:, 1],
+    "Cluster": labels,
+    "Region" : atlas_labels[:n_rois_extracted],
+})
+
+print(f"    Clusters assigned : {dict(zip(*np.unique(labels, return_counts=True)))}")
+
+
+# ── 6. NetworkX Graph of Functional Connectivity ─────────────────────────────
+print("\n[6/6] Building NetworkX functional connectivity graph...")
+
+THRESHOLD = 0.5          # only keep edges with |r| > threshold
+G = nx.Graph()
+region_names = atlas_labels[:n_rois_extracted]
+G.add_nodes_from(range(n_rois_extracted))
+
+edge_weights = []
+for i in range(n_rois_extracted):
+    for j in range(i + 1, n_rois_extracted):
+        w = conn_matrix[i, j]
+        if abs(w) > THRESHOLD:
+            G.add_edge(i, j, weight=float(w))
+            edge_weights.append(abs(w))
+
+print(f"    Nodes : {G.number_of_nodes()}")
+print(f"    Edges (|r|>{THRESHOLD}) : {G.number_of_edges()}")
+
+# Degree centrality
+degree_centrality = nx.degree_centrality(G)
+top5 = sorted(degree_centrality, key=degree_centrality.get, reverse=True)[:5]
+print("    Top-5 hub regions by degree centrality:")
+for idx in top5:
+    print(f"      [{idx:02d}] {region_names[idx]:<45s}  dc={degree_centrality[idx]:.3f}")
+
+
+# ── Visualisation ─────────────────────────────────────────────────────────────
+print("\nGenerating figures...")
+
+palette = sns.color_palette("tab10", n_clusters)
+cmap    = sns.diverging_palette(220, 20, as_cmap=True)
+
+fig = plt.figure(figsize=(20, 16), facecolor="#0d1117")
+fig.suptitle("fMRI Functional Connectivity Analysis", fontsize=18,
+             color="white", fontweight="bold", y=0.98)
+
+gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.38, wspace=0.35)
+
+# --- Panel A : Connectivity matrix -------------------------------------------
+ax1 = fig.add_subplot(gs[0, :2])
+ax1.set_facecolor("#0d1117")
+im = ax1.imshow(conn_matrix, cmap=cmap, vmin=-1, vmax=1, aspect="auto")
+plt.colorbar(im, ax=ax1, fraction=0.03, pad=0.02).ax.yaxis.set_tick_params(color="white", labelcolor="white")
+ax1.set_title("Functional Connectivity Matrix (Pearson r)", color="white", fontsize=13, pad=10)
+ax1.set_xlabel("ROI index", color="#aaaaaa"); ax1.set_ylabel("ROI index", color="#aaaaaa")
+ax1.tick_params(colors="#aaaaaa")
+for spine in ax1.spines.values(): spine.set_edgecolor("#333333")
+
+# --- Panel B : Cluster distribution bar chart --------------------------------
+ax2 = fig.add_subplot(gs[0, 2])
+ax2.set_facecolor("#0d1117")
+sizes = [np.sum(labels == k) for k in range(n_clusters)]
+bars  = ax2.bar(range(n_clusters), sizes,
+                color=[palette[k] for k in range(n_clusters)], edgecolor="#0d1117", linewidth=1.5)
+ax2.set_title("Regions per Cluster", color="white", fontsize=13, pad=10)
+ax2.set_xlabel("Cluster", color="#aaaaaa"); ax2.set_ylabel("# ROIs", color="#aaaaaa")
+ax2.tick_params(colors="#aaaaaa")
+for bar, s in zip(bars, sizes):
+    ax2.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.2,
+             str(s), ha="center", va="bottom", color="white", fontsize=10)
+for spine in ax2.spines.values(): spine.set_edgecolor("#333333")
+
+# --- Panel C : PCA cluster scatter -------------------------------------------
+ax3 = fig.add_subplot(gs[1, 0])
+ax3.set_facecolor("#0d1117")
+for k in range(n_clusters):
+    mask = cluster_df["Cluster"] == k
+    ax3.scatter(cluster_df.loc[mask, "PC1"], cluster_df.loc[mask, "PC2"],
+                c=[palette[k]], label=f"C{k}", s=60, alpha=0.85, edgecolors="none")
+ax3.set_title("PCA of ROI Connectivity Profiles", color="white", fontsize=11, pad=8)
+ax3.set_xlabel(f"PC1 ({pca.explained_variance_ratio_[0]*100:.1f}%)", color="#aaaaaa")
+ax3.set_ylabel(f"PC2 ({pca.explained_variance_ratio_[1]*100:.1f}%)", color="#aaaaaa")
+ax3.tick_params(colors="#aaaaaa")
+legend = ax3.legend(fontsize=8, framealpha=0.2, labelcolor="white")
+for spine in ax3.spines.values(): spine.set_edgecolor("#333333")
+
+# --- Panel D : NetworkX graph ------------------------------------------------
+ax4 = fig.add_subplot(gs[1, 1:])
+ax4.set_facecolor("#0d1117")
+
+pos            = nx.spring_layout(G, seed=42, k=0.6)
+node_colors    = [palette[labels[n]] for n in G.nodes()]
+node_sizes     = [3000 * degree_centrality[n] + 100 for n in G.nodes()]
+edge_color_vals= [G[u][v]["weight"] for u, v in G.edges()]
+
+nx.draw_networkx_nodes(G, pos, ax=ax4, node_color=node_colors,
+                       node_size=node_sizes, alpha=0.9)
+nx.draw_networkx_edges(G, pos, ax=ax4,
+                       edge_color=edge_color_vals, edge_cmap=plt.cm.RdYlGn,
+                       edge_vmin=THRESHOLD, edge_vmax=1.0,
+                       width=1.2, alpha=0.6)
+
+# Label only hub nodes
+for idx in top5:
+    if idx in pos:
+        ax4.text(pos[idx][0], pos[idx][1] + 0.05,
+                 region_names[idx].split(" ")[0],
+                 fontsize=7, color="white", ha="center")
+
+ax4.set_title(f"Functional Connectivity Network  (|r| > {THRESHOLD})\n"
+              f"Node size ∝ degree centrality | Color = cluster",
+              color="white", fontsize=11, pad=8)
+ax4.axis("off")
+
+# Save
+out_path = "/mnt/user-data/outputs/fmri_analysis_results.png"
+plt.savefig(out_path, dpi=150, bbox_inches="tight", facecolor="#0d1117")
+plt.close()
+print(f"\nFigure saved → {out_path}")
+print("\n✓ Pipeline complete.")
